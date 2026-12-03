@@ -2,7 +2,6 @@ package send
 
 import (
 	"context"
-	"encoding/base64"
 	"errors"
 	"flag"
 	"fmt"
@@ -105,7 +104,8 @@ func BuildSendBody(body, signature, quotedText string) string {
 	return body
 }
 
-// InlineImages is a base64-encoded inline image keyed by its Content-ID.
+// InlineImages holds raw image bytes keyed by Content-ID. The sender
+// base64-encodes them once when it builds the MIME message.
 type InlineImages map[string][]byte
 
 // ExtractInlineImages finds markdown image references in body, reads the files,
@@ -124,7 +124,7 @@ func ExtractInlineImages(body string) (string, InlineImages) {
 			continue
 		}
 		cid := fmt.Sprintf("%s%s@%s", uuid.NewString(), filepath.Ext(imgPath), "matcha")
-		images[cid] = []byte(base64.StdEncoding.EncodeToString(imgData))
+		images[cid] = imgData
 		body = strings.Replace(body, imgPath, "cid:"+cid, 1)
 	}
 
@@ -159,9 +159,20 @@ func SendEmailCmd(deps *Dependencies, msg tui.SendEmailMsg) tea.Cmd {
 
 		body := BuildSendBody(msg.Body, msg.Signature, msg.QuotedText)
 		body, images := ExtractInlineImages(body)
-		htmlBody := MarkdownToHTML([]byte(body))
+		htmlBody := string(MarkdownToHTML([]byte(body)))
 
-		attachments := make(map[string][]byte)
+		if HasFailedForwardedAttachments(msg.Forwarded) {
+			return tui.EmailResultMsg{Err: ErrForwardedAttachmentMissing}
+		}
+		var attachments map[string][]byte
+		if msg.Forwarded != nil {
+			plain, htmlStr, fwdImages, fwdAttachments := ComposeForwardedBodies(body, htmlBody, msg.Forwarded)
+			body, htmlBody = plain, htmlStr
+			images = mergeMaps(images, fwdImages)
+			attachments = fwdAttachments
+		} else {
+			attachments = make(map[string][]byte)
+		}
 		for _, attachPath := range msg.AttachmentPaths {
 			fileData, err := os.ReadFile(attachPath)
 			if err != nil {
@@ -170,7 +181,7 @@ func SendEmailCmd(deps *Dependencies, msg tui.SendEmailMsg) tea.Cmd {
 				return tui.EmailResultMsg{Err: fmt.Errorf("could not read attachment %s: %w", filepath.Base(attachPath), err)}
 			}
 			_, filename := filepath.Split(attachPath)
-			attachments[filename] = fileData
+			attachments[uniqueAttachmentName(attachments, filename)] = fileData
 		}
 
 		delaySeconds := deps.Config.GetUndoDelaySeconds()
@@ -178,14 +189,14 @@ func SendEmailCmd(deps *Dependencies, msg tui.SendEmailMsg) tea.Cmd {
 		var prebuiltRaw []byte
 		if msg.SignPGP || msg.EncryptPGP {
 			var buildErr error
-			prebuiltRaw, buildErr = sender.BuildEmail(account, recipients, cc, bcc, msg.Subject, body, string(htmlBody), images, attachments, msg.InReplyTo, msg.References, msg.SignSMIME, msg.EncryptSMIME, msg.SignPGP, msg.EncryptPGP)
+			prebuiltRaw, buildErr = sender.BuildEmail(account, recipients, cc, bcc, msg.Subject, body, htmlBody, images, attachments, msg.InReplyTo, msg.References, msg.SignSMIME, msg.EncryptSMIME, msg.SignPGP, msg.EncryptPGP)
 			if buildErr != nil {
 				log.Printf("Failed to build PGP email: %v", buildErr)
 				return tui.EmailResultMsg{Err: buildErr}
 			}
 		}
 
-		jobID, err := deps.Service.QueueEmail(account.ID, recipients, cc, bcc, msg.Subject, body, string(htmlBody), images, attachments, msg.InReplyTo, msg.References, msg.SignSMIME, msg.EncryptSMIME, false, false, delaySeconds, prebuiltRaw)
+		jobID, err := deps.Service.QueueEmail(account.ID, recipients, cc, bcc, msg.Subject, body, htmlBody, images, attachments, msg.InReplyTo, msg.References, msg.SignSMIME, msg.EncryptSMIME, false, false, delaySeconds, prebuiltRaw)
 		if err != nil {
 			log.Printf("Failed to queue email: %v", err)
 			return tui.EmailResultMsg{Err: err}

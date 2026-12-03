@@ -237,6 +237,7 @@ type Composer struct {
 	attachmentPaths  []string
 	attachmentNames  map[string]string
 	attachmentCursor int
+	forwarded        *config.ForwardedMessage // original message of a forward; its attachments follow attachmentPaths in the list
 	encryptSMIME     bool
 	signSMIME        bool
 	signPGP          bool
@@ -1074,28 +1075,60 @@ func (m *Composer) attachmentDisplayName(path string) string {
 	return filepath.Base(path)
 }
 
+// attachmentCount is the number of picked files plus forwarded attachments.
+// Indexes below len(attachmentPaths) are files; the rest are forwarded parts.
+func (m *Composer) attachmentCount() int {
+	return len(m.attachmentPaths) + len(m.forwardedAttachments())
+}
+
+func (m *Composer) forwardedAttachments() []config.ForwardedAttachment {
+	if m.forwarded == nil {
+		return nil
+	}
+	return m.forwarded.Attachments
+}
+
+// attachmentName returns the display name of the attachment at index i.
+func (m *Composer) attachmentName(i int) string {
+	if i < len(m.attachmentPaths) {
+		return m.attachmentDisplayName(m.attachmentPaths[i])
+	}
+	atts := m.forwardedAttachments()
+	if i-len(m.attachmentPaths) >= len(atts) {
+		return ""
+	}
+	return forwardedAttachmentLabel(atts[i-len(m.attachmentPaths)])
+}
+
+func forwardedAttachmentLabel(att config.ForwardedAttachment) string {
+	if att.Err != "" {
+		return att.Filename + " (" + t("composer.attachment_failed") + ")"
+	}
+	return att.Filename
+}
+
 func (m *Composer) clampAttachmentCursor() {
-	if len(m.attachmentPaths) == 0 {
-		m.attachmentCursor = 0
-		return
+	if n := m.attachmentCount(); m.attachmentCursor >= n {
+		m.attachmentCursor = n - 1
 	}
 	if m.attachmentCursor < 0 {
 		m.attachmentCursor = 0
 	}
-	if m.attachmentCursor >= len(m.attachmentPaths) {
-		m.attachmentCursor = len(m.attachmentPaths) - 1
-	}
 }
 
 func (m *Composer) removeSelectedAttachment() {
-	if len(m.attachmentPaths) == 0 {
-		return
-	}
-
 	m.clampAttachmentCursor()
 	idx := m.attachmentCursor
-	delete(m.attachmentNames, m.attachmentPaths[idx])
-	m.attachmentPaths = append(m.attachmentPaths[:idx], m.attachmentPaths[idx+1:]...)
+	if idx < len(m.attachmentPaths) {
+		delete(m.attachmentNames, m.attachmentPaths[idx])
+		m.attachmentPaths = append(m.attachmentPaths[:idx], m.attachmentPaths[idx+1:]...)
+	} else if m.forwarded != nil {
+		j := idx - len(m.attachmentPaths)
+		atts := m.forwarded.Attachments
+		if j < len(atts) {
+			m.forwarded.Attachments = slices.Delete(atts, j, j+1)
+		}
+	}
 	m.clampAttachmentCursor()
 }
 
@@ -1514,7 +1547,7 @@ func (m *Composer) handlePopupKey(msg tea.KeyPressMsg) bool {
 // handleFormKey handles navigation and activation keys of the form itself.
 func (m *Composer) handleFormKey(msg tea.KeyPressMsg) (bool, tea.Cmd) {
 	kb := config.Keybinds
-	if n := len(m.attachmentPaths); m.focusIndex == focusAttachment && n > 0 {
+	if n := m.attachmentCount(); m.focusIndex == focusAttachment && n > 0 {
 		switch msg.String() {
 		case "up", kb.Global.NavUp:
 			m.attachmentCursor = (m.attachmentCursor - 1 + n) % n
@@ -1539,7 +1572,7 @@ func (m *Composer) handleFormKey(msg tea.KeyPressMsg) (bool, tea.Cmd) {
 	case kb.Composer.NextField, kb.Composer.PrevField:
 		return true, m.cycleFieldFocus(msg.String() == kb.Composer.PrevField)
 	case kb.Composer.Delete:
-		if m.focusIndex == focusAttachment && len(m.attachmentPaths) > 0 {
+		if m.focusIndex == focusAttachment && m.attachmentCount() > 0 {
 			m.removeSelectedAttachment()
 			return true, nil
 		}
@@ -1633,6 +1666,10 @@ func (m *Composer) sendCmd() tea.Cmd {
 		msg := t("composer.recipient_required")
 		return func() tea.Msg { return NotifyMsg{Message: msg} }
 	}
+	if m.hasFailedForwardedAttachment() {
+		msg := t("composer.attachment_failed_remove")
+		return func() tea.Msg { return NotifyMsg{Message: msg} }
+	}
 	acc := m.getSelectedAccount()
 	accountID := ""
 	if acc != nil {
@@ -1655,6 +1692,7 @@ func (m *Composer) sendCmd() tea.Cmd {
 			AccountID:       accountID,
 			FromOverride:    fromOverride,
 			QuotedText:      m.quotedText,
+			Forwarded:       m.forwarded,
 			InReplyTo:       m.inReplyTo,
 			References:      m.references,
 			Signature:       m.signatureInput.Value(),
@@ -1884,7 +1922,7 @@ func (m *Composer) renderForm() string {
 		sigH:      m.signatureInput.Height(),
 		showSig:   true,
 		showTip:   tip != "",
-		attachGap: len(m.attachmentPaths) > 0,
+		attachGap: m.attachmentCount() > 0,
 		buttonGap: true,
 		keepSig:   m.focusIndex == focusSignature,
 	}
@@ -2044,7 +2082,7 @@ func (m *Composer) fromFieldView() string {
 func (m *Composer) attachmentBlocks() []composerBlock {
 	w := m.width
 	focused := m.focusIndex == focusAttachment
-	if len(m.attachmentPaths) == 0 {
+	if m.attachmentCount() == 0 {
 		text := fmt.Sprintf("%s %s (%s)", t("composer.attachments"), t("composer.attachments_none"), t("composer.enter_to_add"))
 		line := blurredStyle.Render("  " + text)
 		if focused {
@@ -2057,14 +2095,14 @@ func (m *Composer) attachmentBlocks() []composerBlock {
 	if focused {
 		headerPrefix, headerStyle = "> ", focusedStyle
 	}
-	header := headerStyle.Render(fmt.Sprintf("%s%s (%d):", headerPrefix, t("composer.attachments"), len(m.attachmentPaths)))
+	header := headerStyle.Render(fmt.Sprintf("%s%s (%d):", headerPrefix, t("composer.attachments"), m.attachmentCount()))
 	blocks := []composerBlock{composerField(truncateLines(attachmentStyle.Render(header), w), focusAttachment)}
-	for i, p := range m.attachmentPaths {
+	for i := 0; i < m.attachmentCount(); i++ {
 		cursor, style := "    ", blurredStyle
 		if focused && i == m.attachmentCursor {
 			cursor, style = "  > ", focusedStyle
 		}
-		line := attachmentStyle.Render(style.Render(cursor + m.attachmentDisplayName(p)))
+		line := attachmentStyle.Render(style.Render(cursor + m.attachmentName(i)))
 		blocks = append(blocks, composerBlock{text: truncateLines(line, w), focus: focusAttachment, attachment: i})
 	}
 	return blocks
@@ -2569,6 +2607,32 @@ func (m *Composer) GetQuotedText() string {
 	return m.quotedText
 }
 
+// SetForwarded attaches the original message of a forward. Its body is sent
+// as-is below the user's text and its files join the attachment list.
+func (m *Composer) SetForwarded(f *config.ForwardedMessage) {
+	m.forwarded = f
+	m.clampAttachmentCursor()
+}
+
+// hasFailedForwardedAttachment reports whether a forwarded attachment is
+// still marked as failed to load.
+func (m *Composer) hasFailedForwardedAttachment() bool {
+	if m.forwarded == nil {
+		return false
+	}
+	for _, att := range m.forwarded.Attachments {
+		if att.Err != "" || len(att.Data) == 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// GetForwarded returns the forwarded original message, if any.
+func (m *Composer) GetForwarded() *config.ForwardedMessage {
+	return m.forwarded
+}
+
 // GetInReplyTo returns the In-Reply-To header value.
 func (m *Composer) GetInReplyTo() string {
 	return m.inReplyTo
@@ -2612,7 +2676,7 @@ func (m *Composer) HasContent() bool {
 	return m.hasAnyRecipient() ||
 		strings.TrimSpace(m.subjectInput.Value()) != "" ||
 		strings.TrimSpace(m.bodyInput.Value()) != "" ||
-		len(m.attachmentPaths) > 0
+		m.attachmentCount() > 0
 }
 
 // ToDraft converts the composer state to a Draft for saving.
@@ -2630,6 +2694,7 @@ func (m *Composer) ToDraft() config.Draft {
 		InReplyTo:       m.inReplyTo,
 		References:      m.references,
 		QuotedText:      m.quotedText,
+		Forwarded:       m.forwarded,
 		SignSMIME:       m.signSMIME,
 		EncryptSMIME:    m.encryptSMIME,
 		SignPGP:         m.signPGP,
@@ -2655,6 +2720,7 @@ func NewComposerFromDraft(draft config.Draft, accounts []config.Account, hideTip
 	m.inReplyTo = draft.InReplyTo
 	m.references = draft.References
 	m.quotedText = draft.QuotedText
+	m.forwarded = draft.Forwarded
 	m.signSMIME = draft.SignSMIME
 	m.encryptSMIME = draft.EncryptSMIME
 	m.signPGP = draft.SignPGP
